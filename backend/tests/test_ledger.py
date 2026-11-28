@@ -1,0 +1,166 @@
+import os
+
+os.environ["LEDGER_DATABASE_URL"] = os.environ.get(
+    "LEDGER_TEST_DATABASE_URL", "sqlite:///./ledger-test.db"
+)
+os.environ["LEDGER_UI_USER"] = "ed"
+os.environ["LEDGER_UI_PASSWORD"] = "password"
+os.environ["LEDGER_INGEST_TOKEN"] = "token"
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ledger.db import Base
+from ledger.main import app, engine
+
+
+@pytest.fixture
+def client():
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    with TestClient(app) as client:
+        yield client
+    Base.metadata.drop_all(engine)
+
+
+def test_ingestion_idempotency_and_manual_corrections(client):
+    token = {"Authorization": "Bearer token"}
+    first = {
+        "event_id": "mail:1",
+        "fields": {
+            "merchant": "Shop",
+            "amount": "12.34",
+            "currency": "GBP",
+            "status": "ordered",
+        },
+    }
+    result = client.post("/api/ingest", headers=token, json=first)
+    assert result.status_code == 200
+    entry = result.json()["entry"]
+    assert client.post("/api/ingest", headers=token, json=first).json()["replayed"]
+    assert (
+        client.post(
+            "/api/ingest",
+            headers=token,
+            json={**first, "fields": {"merchant": "Other"}},
+        ).status_code
+        == 409
+    )
+    changed = client.patch(
+        f"/api/entries/{entry['id']}",
+        auth=("ed", "password"),
+        json={"merchant": "My Shop", "category": "Food"},
+    )
+    assert changed.status_code == 200
+    second = {
+        "event_id": "mail:2",
+        "entry_id": entry["id"],
+        "fields": {"merchant": "SHOP", "status": "paid"},
+    }
+    updated = client.post("/api/ingest", headers=token, json=second).json()["entry"]
+    assert updated["merchant"] == "My Shop"
+    assert updated["category"] == "Food"
+    assert updated["status"] == "paid"
+    assert len(updated["evidence"]) == 2
+    third = client.post(
+        "/api/ingest",
+        headers=token,
+        json={"event_id": "mail:3", "fields": {"merchant": "my shop"}},
+    )
+    assert third.json()["entry"]["category"] == "Food"
+
+
+def test_authentication_and_card_validation(client):
+    assert client.get("/api/entries").status_code == 401
+    assert (
+        client.post(
+            "/api/entries", auth=("ed", "password"), json={"amount": 12.34}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post("/api/ingest", auth=("ed", "password"), json={}).status_code == 401
+    )
+    assert (
+        client.get(
+            "/api/entries", headers={"Authorization": "Bearer token"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/entries",
+            auth=("ed", "password"),
+            json={"card": "1234 5678 9012 3456"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/entries", auth=("ed", "password"), json={"card": "Visa 3456"}
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/entries",
+            auth=("ed", "password"),
+            json={"source_url": "javascript:alert(1)"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/entries",
+            auth=("ed", "password"),
+            headers={"Origin": "https://evil.example"},
+            json={},
+        ).status_code
+        == 403
+    )
+
+
+def test_explicit_merge_keeps_evidence_and_redirects_old_ids(client):
+    token = {"Authorization": "Bearer token"}
+    a = client.post(
+        "/api/ingest",
+        headers=token,
+        json={"event_id": "mail:a", "fields": {"merchant": "Shop", "amount": "10.00"}},
+    ).json()["entry"]
+    b = client.post(
+        "/api/ingest",
+        headers=token,
+        json={
+            "event_id": "mail:b",
+            "fields": {"merchant": "SHOP", "description": "Coffee"},
+        },
+    ).json()["entry"]
+    client.patch(
+        f"/api/entries/{a['id']}",
+        auth=("ed", "password"),
+        json={"description": "My description"},
+    )
+    result = client.post(
+        f"/api/entries/{a['id']}/merge",
+        auth=("ed", "password"),
+        json={"source_id": b["id"]},
+    )
+    assert result.status_code == 200
+    assert result.json()["description"] == "My description"
+    assert len(result.json()["evidence"]) == 2
+    later = client.post(
+        "/api/ingest",
+        headers=token,
+        json={"event_id": "mail:c", "entry_id": b["id"], "fields": {"status": "paid"}},
+    )
+    assert later.json()["entry"]["id"] == a["id"]
+    assert len(later.json()["entry"]["evidence"]) == 3
+    replay = client.post(
+        "/api/ingest",
+        headers=token,
+        json={
+            "event_id": "mail:b",
+            "fields": {"merchant": "SHOP", "description": "Coffee"},
+        },
+    )
+    assert replay.json()["replayed"] and replay.json()["entry"]["id"] == a["id"]
