@@ -9,7 +9,7 @@
       packages = forAll (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          python = pkgs.python313.withPackages (p: with p; [ fastapi uvicorn sqlalchemy psycopg alembic ]);
+          python = pkgs.python314.withPackages (p: with p; [ fastapi uvicorn sqlalchemy psycopg alembic ]);
           frontend = pkgs.buildNpmPackage {
             pname = "spend-ledger-frontend";
             version = "0.1.0";

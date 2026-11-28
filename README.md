@@ -6,7 +6,7 @@ The application has a FastAPI JSON API and a React/TypeScript UI served from one
 
 ## Running locally
 
-Requires Python 3.12+, Node, and PostgreSQL. Set these environment variables using a private environment file or secret manager:
+Requires Python 3.14+, Node, and PostgreSQL (CI tests against PostgreSQL 18). Set these environment variables using a private environment file or secret manager:
 
 ```
 LEDGER_DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST/spend_ledger
