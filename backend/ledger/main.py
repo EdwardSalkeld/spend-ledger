@@ -57,7 +57,7 @@ async def auth(request: Request, call_next):
             ok = hmac.compare_digest(
                 user.encode(), UI_USER.encode()
             ) and hmac.compare_digest(password.encode(), UI_PASSWORD.encode())
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             pass
     if not ok:
         return JSONResponse(
