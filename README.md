@@ -1,6 +1,6 @@
 # Spend Ledger
 
-A private, editable ledger for payment and renewal information extracted from email. An email-derived record is evidence of what a message says, not proof of bank settlement. In-person payments and purchases without email are not included.
+A private, editable ledger for spending information extracted from email.
 
 The application has a FastAPI JSON API and a React/TypeScript UI served from one process. PostgreSQL stores entries, source evidence, manual field locks and exact-merchant category rules. Alembic manages schema changes. There is no email or LLM integration in this repository.
 
@@ -31,18 +31,18 @@ Nix packages `.#api`, `.#frontend` and `.#migrate` are provided; `spend-ledger-m
   "fields": {
     "merchant": "Example shop", "description": "Coffee",
     "amount": "12.50", "currency": "GBP", "date": "2026-11-28",
-    "category": "Food", "card": "Visa 1234", "status": "ordered",
-    "kind": "payment", "source_url": "https://mail.example/message/123",
+    "category": "Food", "card": "Visa 1234",
+    "source_url": "https://mail.example/message/123",
     "needs_review": true
   }
 }
 ```
 
-Send monetary amounts as decimal strings, a three-letter uppercase currency, and ISO dates. Values may be null or omitted when unknown. Only a card label and at most four digits are accepted. Supported statuses are `unknown`, `expected`, `ordered`, `paid`, `cancelled`, `refunded` and `failed`; kinds are `payment`, `refund` and `commitment`.
+Send monetary amounts as decimal strings, a three-letter uppercase currency, and ISO dates. Values may be null or omitted when unknown. Only a card label and at most four digits are accepted. Legacy queued ingestion events containing status or kind are accepted for retry compatibility, but those values are ignored.
 
 `event_id` is an immutable, stable source-event identity. Repeating the identical event returns the existing entry with `replayed: true`; reusing it for different content returns 409. Include an `entry_id` only when the caller has established that the email concerns that entry; otherwise a new entry marked for review is created. The ledger does not automatically match related messages; the UI can merge duplicates explicitly, preserving evidence and redirecting old entry IDs. An unknown `entry_id` returns 404. Each source is retained as evidence; no raw email body is required. Never send full card numbers.
 
-Browser-authenticated `GET /api/entries`, `POST /api/entries` and `PATCH /api/entries/{id}` support the UI. Edits lock individual fields so subsequent ingestion cannot overwrite them, even when the corrected value is empty. Editing a category also remembers it for future new entries from the same exact merchant name, case-insensitively, when the incoming event has no category. Changes do not rewrite older entries. The UI separates expected payments and provides a needs-review view, search, month and category filters. Totals are grouped by currency and distinguish expected from paid records; refunds are excluded rather than estimated as net spend.
+Browser-authenticated `GET /api/entries`, `POST /api/entries` and `PATCH /api/entries/{id}` support the UI. Edits lock individual fields so subsequent ingestion cannot overwrite them, even when the corrected value is empty. Editing a category also remembers it for future new entries from the same exact merchant name, case-insensitively, when the incoming event has no category. Changes do not rewrite older entries. The UI provides a needs-review view, search, month and category filters. Totals include all visible entries, grouped by currency.
 
 ## Tests
 
