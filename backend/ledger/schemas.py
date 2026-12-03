@@ -15,10 +15,6 @@ class Fields(BaseModel):
     date: DateValue | None = None
     category: str | None = Field(default=None, max_length=100)
     card: str | None = Field(default=None, max_length=100)
-    status: Literal[
-        "unknown", "expected", "ordered", "paid", "cancelled", "refunded", "failed"
-    ] = "unknown"
-    kind: Literal["payment", "refund", "commitment"] = "payment"
     source_url: str | None = Field(default=None, max_length=2000)
     needs_review: bool = True
 
@@ -53,8 +49,6 @@ class Patch(BaseModel):
     date: DateValue | None = None
     category: str | None = None
     card: str | None = None
-    status: str | None = None
-    kind: str | None = None
     source_url: str | None = None
     needs_review: bool | None = None
 
@@ -72,9 +66,32 @@ class Ingest(BaseModel):
     entry_id: int | None = Field(default=None, gt=0)
     fields: Fields
 
+    @model_validator(mode="before")
+    @classmethod
+    def accept_queued_legacy_fields(cls, value):
+        if isinstance(value, dict) and isinstance(value.get("fields"), dict):
+            value = {
+                **value,
+                "fields": {
+                    k: v
+                    for k, v in value["fields"].items()
+                    if k not in {"status", "kind"}
+                },
+            }
+        return value
+
     @model_validator(mode="after")
     def validate_url(self):
         return self
+
+
+class LegacyFields(Fields):
+    """For idempotency and queued deliveries from older Chatting releases."""
+
+    status: Literal[
+        "unknown", "expected", "ordered", "paid", "cancelled", "refunded", "failed"
+    ] = "unknown"
+    kind: Literal["payment", "refund", "commitment"] = "payment"
 
 
 class Merge(BaseModel):

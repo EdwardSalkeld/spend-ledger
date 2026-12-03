@@ -60,7 +60,7 @@ def test_ingestion_idempotency_and_manual_corrections(client):
     updated = client.post("/api/ingest", headers=token, json=second).json()["entry"]
     assert updated["merchant"] == "My Shop"
     assert updated["category"] == "Food"
-    assert updated["status"] == "paid"
+    assert "status" not in updated and "kind" not in updated
     assert len(updated["evidence"]) == 2
     third = client.post(
         "/api/ingest",
@@ -68,6 +68,14 @@ def test_ingestion_idempotency_and_manual_corrections(client):
         json={"event_id": "mail:3", "fields": {"merchant": "my shop"}},
     )
     assert third.json()["entry"]["category"] == "Food"
+    assert (
+        client.patch(
+            f"/api/entries/{entry['id']}",
+            auth=("ed", "password"),
+            json={"status": "paid"},
+        ).status_code
+        == 422
+    )
 
 
 def test_authentication_and_card_validation(client):
@@ -164,3 +172,56 @@ def test_explicit_merge_keeps_evidence_and_redirects_old_ids(client):
         },
     )
     assert replay.json()["replayed"] and replay.json()["entry"]["id"] == a["id"]
+
+
+def test_replays_existing_legacy_event_without_exposing_old_fields(client):
+    import hashlib
+    import json
+
+    from sqlalchemy.orm import Session
+
+    from ledger.db import Entry, Evidence
+    from ledger.schemas import LegacyFields
+
+    fields = {
+        "merchant": "Shop",
+        "amount": "10.00",
+        "status": "ordered",
+        "kind": "commitment",
+    }
+    payload = {
+        "event_id": "mail:legacy",
+        "entry_id": None,
+        "fields": LegacyFields(**fields).model_dump(mode="json"),
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    with Session(engine) as db:
+        entry = Entry(
+            merchant="Shop",
+            status="ordered",
+            kind="commitment",
+            locked_fields=["status"],
+        )
+        db.add(entry)
+        db.flush()
+        db.add(
+            Evidence(
+                id="mail:legacy",
+                fingerprint=fingerprint,
+                entry_id=entry.id,
+                extracted=payload["fields"],
+            )
+        )
+        db.commit()
+    result = client.post(
+        "/api/ingest",
+        headers={"Authorization": "Bearer token"},
+        json={"event_id": "mail:legacy", "fields": fields},
+    )
+    assert result.status_code == 200 and result.json()["replayed"]
+    assert (
+        "status" not in result.json()["entry"] and "kind" not in result.json()["entry"]
+    )
+    assert "status" not in result.json()["entry"]["locked_fields"]

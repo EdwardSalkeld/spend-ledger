@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .db import CategoryRule, Entry, EntryAlias, Evidence
-from .schemas import Fields, Ingest, Merge, Patch
+from .schemas import Fields, Ingest, LegacyFields, Merge, Patch
 
 DATABASE_URL = os.environ.get(
     "LEDGER_DATABASE_URL", "postgresql+psycopg://localhost/spend_ledger"
@@ -100,7 +100,9 @@ def output(entry: Entry, db: Session):
     data = Fields.model_validate(entry).model_dump(mode="json")
     data.update(
         id=entry.id,
-        locked_fields=entry.locked_fields,
+        locked_fields=[
+            field for field in entry.locked_fields if field not in {"status", "kind"}
+        ],
         created_at=entry.created_at.isoformat(),
         updated_at=entry.updated_at.isoformat(),
     )
@@ -193,8 +195,6 @@ def merge_entry(entry_id: int, merge: Merge, db: DBSession):
     ):
         if getattr(target, field) is None and field not in target.locked_fields:
             setattr(target, field, getattr(source, field))
-    if target.status == "unknown" and "status" not in target.locked_fields:
-        target.status = source.status
     db.execute(
         update(Evidence)
         .where(Evidence.entry_id == source.id)
@@ -215,8 +215,14 @@ def merge_entry(entry_id: int, merge: Merge, db: DBSession):
 
 
 @app.post("/api/ingest")
-def ingest(event: Ingest, db: DBSession):
+async def ingest(event: Ingest, request: Request, db: DBSession):
+    raw = await request.json()
+    try:
+        legacy_fields = LegacyFields.model_validate(raw["fields"])
+    except ValidationError as error:
+        raise HTTPException(422, detail=json.loads(error.json())) from error
     payload = event.model_dump(mode="json")
+    payload["fields"] = legacy_fields.model_dump(mode="json")
     fingerprint = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
