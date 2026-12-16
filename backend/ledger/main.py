@@ -17,6 +17,7 @@ from sqlalchemy import create_engine, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .cards import normalize_card
 from .db import CategoryRule, Entry, EntryAlias, Evidence
 from .schemas import Fields, Ingest, LegacyFields, Merge, Patch
 
@@ -132,6 +133,7 @@ def list_entries(db: DBSession):
 @app.post("/api/entries", status_code=201)
 def create_entry(fields: Fields, db: DBSession):
     entry = Entry(**fields.model_dump(), locked_fields=list(fields.model_fields_set))
+    entry.card = normalize_card(entry.card)
     db.add(entry)
     db.commit()
     db.refresh(entry)
@@ -151,6 +153,8 @@ def edit_entry(entry_id: int, patch: Patch, db: DBSession):
         raise HTTPException(422, detail=json.loads(error.json())) from error
     for key in changes:
         setattr(entry, key, getattr(validated, key))
+    if "card" in changes:
+        entry.card = normalize_card(entry.card)
     if "category" in changes and entry.merchant:
         merchant = entry.merchant.strip().casefold()
         if merchant:
@@ -244,6 +248,7 @@ async def ingest(event: Ingest, request: Request, db: DBSession):
         raise HTTPException(404, "Entry not found")
     if entry is None:
         entry = Entry(**event.fields.model_dump(), locked_fields=[])
+        entry.card = normalize_card(entry.card)
         if entry.merchant and not entry.category:
             rule = db.get(CategoryRule, entry.merchant.strip().casefold())
             if rule:
@@ -253,6 +258,8 @@ async def ingest(event: Ingest, request: Request, db: DBSession):
     else:
         for key, value in event.fields.model_dump(exclude_unset=True).items():
             if key not in entry.locked_fields:
+                if key == "card":
+                    value = normalize_card(value)
                 setattr(entry, key, value)
         entry.updated_at = datetime.now(UTC)
     db.add(
