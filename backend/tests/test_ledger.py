@@ -128,6 +128,63 @@ def test_authentication_and_card_validation(client):
     )
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "CARD •••• 2756",
+        "Visa 2756",
+        "Visa-2756",
+        "Credit Card 2756",
+        "Credit card ending in 2756",
+        "Card ending 2756",
+        "2756",
+    ],
+)
+def test_card_labels_are_normalized_and_event_replay_is_unchanged(client, label):
+    token = {"Authorization": "Bearer token"}
+    payload = {"event_id": "card:1", "fields": {"card": label}}
+    first = client.post("/api/ingest", headers=token, json=payload)
+    assert first.status_code == 200
+    assert first.json()["entry"]["card"] == "Card ending 2756"
+    assert client.post("/api/ingest", headers=token, json=payload).json()["replayed"]
+    assert (
+        client.post(
+            "/api/ingest",
+            headers=token,
+            json={
+                "event_id": "card:1",
+                "fields": {"card": "Visa 2756" if label != "Visa 2756" else "2756"},
+            },
+        ).status_code
+        == 409
+    )
+    entry_id = first.json()["entry"]["id"]
+    edited = client.patch(
+        f"/api/entries/{entry_id}", auth=("ed", "password"), json={"card": "Visa-2756"}
+    )
+    assert edited.json()["card"] == "Card ending 2756"
+    assert "card" in edited.json()["locked_fields"]
+    updated = client.post(
+        "/api/ingest",
+        headers=token,
+        json={
+            "event_id": "card:2",
+            "entry_id": entry_id,
+            "fields": {"card": "Visa 1111"},
+        },
+    )
+    assert updated.json()["entry"]["card"] == "Card ending 2756"
+
+
+def test_unknown_and_partial_card_labels_are_preserved(client):
+    for label in ["Starling Bank Limited ••13", "Corporate card", None]:
+        response = client.post(
+            "/api/entries", auth=("ed", "password"), json={"card": label}
+        )
+        assert response.status_code == 201
+        assert response.json()["card"] == label
+
+
 def test_explicit_merge_keeps_evidence_and_redirects_old_ids(client):
     token = {"Authorization": "Bearer token"}
     a = client.post(
