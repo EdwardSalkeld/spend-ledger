@@ -5,21 +5,23 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .cards import normalize_card
-from .db import CategoryRule, Entry, EntryAlias, Evidence
-from .schemas import Fields, Ingest, LegacyFields, Merge, Patch
+from .db import CategoryRule, Entry, EntryAlias, EntryChange, Evidence
+from .schemas import Change, Fields, Ingest, LegacyFields, Merge, Patch
 
 DATABASE_URL = os.environ.get(
     "LEDGER_DATABASE_URL", "postgresql+psycopg://localhost/spend_ledger"
@@ -28,6 +30,7 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 UI_USER = os.environ.get("LEDGER_UI_USER", "")
 UI_PASSWORD = os.environ.get("LEDGER_UI_PASSWORD", "")
 INGEST_TOKEN = os.environ.get("LEDGER_INGEST_TOKEN", "")
+AGENT_TOKEN = os.environ.get("LEDGER_AGENT_TOKEN", "")
 STATIC_DIR = Path(os.environ.get("LEDGER_STATIC_DIR", "../frontend/dist"))
 
 
@@ -37,6 +40,8 @@ async def lifespan(_app):
         raise RuntimeError(
             "LEDGER_UI_USER, LEDGER_UI_PASSWORD and LEDGER_INGEST_TOKEN are required"
         )
+    if AGENT_TOKEN and AGENT_TOKEN == INGEST_TOKEN:
+        raise RuntimeError("LEDGER_AGENT_TOKEN must differ from LEDGER_INGEST_TOKEN")
     yield
 
 
@@ -47,10 +52,23 @@ app = FastAPI(title="Spend Ledger", lifespan=lifespan)
 async def auth(request: Request, call_next):
     header = request.headers.get("authorization", "")
     ok = False
+    request.state.actor = "owner"
     if request.url.path == "/api/ingest":
         ok = bool(INGEST_TOKEN) and hmac.compare_digest(
             header.encode(), ("Bearer " + INGEST_TOKEN).encode()
         )
+    elif header.startswith("Bearer "):
+        path = request.url.path
+        ok = (
+            bool(AGENT_TOKEN)
+            and hmac.compare_digest(header.encode(), ("Bearer " + AGENT_TOKEN).encode())
+            and (path == "/api/entries" or path.startswith("/api/entries/"))
+        )
+        if ok and path == "/api/entries" and request.method not in ("GET", "HEAD"):
+            return JSONResponse(
+                {"detail": "The agent token cannot create entries"}, status_code=403
+            )
+        request.state.actor = "agent"
     elif header.startswith("Basic ") and UI_USER and UI_PASSWORD:
         try:
             decoded = base64.b64decode(header[6:], validate=True).decode()
@@ -101,6 +119,8 @@ def output(entry: Entry, db: Session):
     data = Fields.model_validate(entry).model_dump(mode="json")
     data.update(
         id=entry.id,
+        version=entry.version,
+        voided_at=entry.voided_at.isoformat() if entry.voided_at else None,
         locked_fields=[
             field for field in entry.locked_fields if field not in {"status", "kind"}
         ],
@@ -122,12 +142,157 @@ def output(entry: Entry, db: Session):
     return data
 
 
-@app.get("/api/entries")
-def list_entries(db: DBSession):
-    entries = db.scalars(
-        select(Entry).order_by(Entry.date.desc().nulls_last(), Entry.id.desc())
+def snapshot(entry: Entry, db: Session):
+    """Everything needed to see, or restore by hand, an entry before a change."""
+    data = {
+        column.name: getattr(entry, column.name) for column in Entry.__table__.columns
+    }
+    data["evidence"] = db.scalars(
+        select(Evidence.id).where(Evidence.entry_id == entry.id).order_by(Evidence.id)
     ).all()
-    return [output(entry, db) for entry in entries]
+    data["aliases"] = db.scalars(
+        select(EntryAlias.old_id)
+        .where(EntryAlias.entry_id == entry.id)
+        .order_by(EntryAlias.old_id)
+    ).all()
+    return jsonable_encoder(data, custom_encoder={Decimal: str})
+
+
+def resolve(entry_id: int, db: Session):
+    """Follow a merged entry's old id to the entry that kept its evidence."""
+    alias = db.get(EntryAlias, entry_id)
+    return db.get(Entry, alias.entry_id if alias else entry_id)
+
+
+def lock(ids: list[int], db: Session):
+    # A consistent order stops overlapping merges from deadlocking.
+    entries = db.scalars(
+        select(Entry).where(Entry.id.in_(ids)).order_by(Entry.id).with_for_update()
+    ).all()
+    return {entry.id: entry for entry in entries}
+
+
+def found(entry_id: int, entries: dict[int, Entry], db: Session):
+    if entry_id in entries:
+        return entries[entry_id]
+    if alias := db.get(EntryAlias, entry_id):
+        raise HTTPException(
+            409, f"Entry {entry_id} was merged into entry {alias.entry_id}"
+        )
+    raise HTTPException(404, "Entry not found")
+
+
+def check_version(entry: Entry, expected: int | None):
+    if expected is not None and entry.version != expected:
+        raise HTTPException(
+            409, f"Entry {entry.id} changed: expected {expected}, now {entry.version}"
+        )
+
+
+def check_active(entry: Entry):
+    if entry.voided_at:
+        raise HTTPException(409, f"Entry {entry.id} is voided; restore it first")
+
+
+class Operation:
+    """One audited change. Create it only after locking the affected entries, so
+    that a concurrent retry sees the first attempt's committed record."""
+
+    def __init__(self, request, db, action, entry_id, body: Change):
+        self.db, self.action, self.entry_id, self.body = db, action, entry_id, body
+        self.actor = request.state.actor
+        if self.actor == "agent":
+            required = ["operation_id", "reason", "expected_version"]
+            if action == "merge":
+                required.append("expected_source_version")
+            if missing := [key for key in required if getattr(body, key) is None]:
+                raise HTTPException(422, "Agent changes require " + ", ".join(missing))
+        self.fingerprint = hashlib.sha256(
+            json.dumps(
+                [action, entry_id, body.model_dump(mode="json", exclude_unset=True)],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
+    def replayed(self):
+        """Return the current entry when this exact operation already happened."""
+        if self.body.operation_id is None:
+            return None
+        previous = self.db.scalar(
+            select(EntryChange).where(
+                EntryChange.operation_id == self.body.operation_id
+            )
+        )
+        if previous is None:
+            return None
+        if previous.fingerprint != self.fingerprint:
+            raise HTTPException(409, "Operation identity already used differently")
+        return output(resolve(self.entry_id, self.db), self.db)
+
+    def record(self, *entries: Entry, source_id: int | None = None):
+        """Save the entries as they are now. Call before modifying them."""
+        self.db.add(
+            EntryChange(
+                operation_id=self.body.operation_id,
+                fingerprint=self.fingerprint,
+                action=self.action,
+                actor=self.actor,
+                reason=self.body.reason,
+                entry_id=self.entry_id,
+                source_id=source_id,
+                before=[snapshot(entry, self.db) for entry in entries],
+            )
+        )
+
+    def commit(self, entry: Entry):
+        entry.version += 1
+        entry.updated_at = datetime.now(UTC)
+        try:
+            self.db.commit()
+        except IntegrityError as error:
+            self.db.rollback()
+            raise HTTPException(409, "Conflicting change; reload and retry") from error
+        self.db.refresh(entry)
+        return output(entry, self.db)
+
+
+@app.get("/api/entries")
+def list_entries(db: DBSession, include_voided: bool = False):
+    query = select(Entry).order_by(Entry.date.desc().nulls_last(), Entry.id.desc())
+    if not include_voided:
+        query = query.where(Entry.voided_at.is_(None))
+    return [output(entry, db) for entry in db.scalars(query).all()]
+
+
+@app.get("/api/entries/{entry_id}")
+def get_entry(entry_id: int, db: DBSession):
+    entry = resolve(entry_id, db)
+    if entry is None:
+        raise HTTPException(404, "Entry not found")
+    return output(entry, db)
+
+
+@app.get("/api/entries/{entry_id}/changes")
+def list_changes(entry_id: int, db: DBSession):
+    changes = db.scalars(
+        select(EntryChange)
+        .where(or_(EntryChange.entry_id == entry_id, EntryChange.source_id == entry_id))
+        .order_by(EntryChange.id)
+    )
+    return [
+        {
+            "operation_id": change.operation_id,
+            "action": change.action,
+            "actor": change.actor,
+            "reason": change.reason,
+            "entry_id": change.entry_id,
+            "source_id": change.source_id,
+            "before": change.before,
+            "created_at": change.created_at.isoformat(),
+        }
+        for change in changes
+    ]
 
 
 @app.post("/api/entries", status_code=201)
@@ -141,21 +306,27 @@ def create_entry(fields: Fields, db: DBSession):
 
 
 @app.patch("/api/entries/{entry_id}")
-def edit_entry(entry_id: int, patch: Patch, db: DBSession):
-    entry = db.scalar(select(Entry).where(Entry.id == entry_id).with_for_update())
-    if entry is None:
-        raise HTTPException(404, "Entry not found")
+def edit_entry(entry_id: int, patch: Patch, request: Request, db: DBSession):
+    entries = lock([entry_id], db)
+    operation = Operation(request, db, "edit", entry_id, patch)
+    if (replay := operation.replayed()) is not None:
+        return replay
+    entry = found(entry_id, entries, db)
+    check_version(entry, patch.expected_version)
+    check_active(entry)
     values = Fields.model_validate(entry).model_dump()
-    changes = patch.model_dump(exclude_unset=True)
+    changes = patch.model_dump(exclude_unset=True, exclude=set(Change.model_fields))
     try:
         validated = Fields(**{**values, **changes})
     except ValidationError as error:
         raise HTTPException(422, detail=json.loads(error.json())) from error
+    operation.record(entry)
     for key in changes:
         setattr(entry, key, getattr(validated, key))
     if "card" in changes:
         entry.card = normalize_card(entry.card)
-    if "category" in changes and entry.merchant:
+    # Only the owner's choice of category becomes a rule for future entries.
+    if "category" in changes and entry.merchant and operation.actor == "owner":
         merchant = entry.merchant.strip().casefold()
         if merchant:
             rule = db.get(CategoryRule, merchant)
@@ -167,26 +338,53 @@ def edit_entry(entry_id: int, patch: Patch, db: DBSession):
             elif rule:
                 db.delete(rule)
     entry.locked_fields = sorted(set(entry.locked_fields) | set(changes))
-    entry.updated_at = datetime.now(UTC)
-    db.commit()
-    db.refresh(entry)
-    return output(entry, db)
+    return operation.commit(entry)
+
+
+@app.post("/api/entries/{entry_id}/void")
+def void_entry(entry_id: int, change: Change, request: Request, db: DBSession):
+    return set_voided("void", entry_id, change, request, db)
+
+
+@app.post("/api/entries/{entry_id}/restore")
+def restore_entry(entry_id: int, change: Change, request: Request, db: DBSession):
+    return set_voided("restore", entry_id, change, request, db)
+
+
+def set_voided(
+    action: str, entry_id: int, change: Change, request: Request, db: Session
+):
+    entries = lock([entry_id], db)
+    operation = Operation(request, db, action, entry_id, change)
+    if (replay := operation.replayed()) is not None:
+        return replay
+    entry = found(entry_id, entries, db)
+    check_version(entry, change.expected_version)
+    if bool(entry.voided_at) == (action == "void"):
+        return output(entry, db)
+    operation.record(entry)
+    entry.voided_at = datetime.now(UTC) if action == "void" else None
+    return operation.commit(entry)
 
 
 @app.post("/api/entries/{entry_id}/merge")
-def merge_entry(entry_id: int, merge: Merge, db: DBSession):
+def merge_entry(entry_id: int, merge: Merge, request: Request, db: DBSession):
     if entry_id == merge.source_id:
         raise HTTPException(422, "Choose a different source entry")
-    entries = db.scalars(
-        select(Entry)
-        .where(Entry.id.in_([entry_id, merge.source_id]))
-        .order_by(Entry.id)
-        .with_for_update()
-    ).all()
-    by_id = {entry.id: entry for entry in entries}
-    if entry_id not in by_id or merge.source_id not in by_id:
-        raise HTTPException(404, "Entry not found")
-    target, source = by_id[entry_id], by_id[merge.source_id]
+    entries = lock([entry_id, merge.source_id], db)
+    operation = Operation(request, db, "merge", entry_id, merge)
+    if (replay := operation.replayed()) is not None:
+        return replay
+    target = found(entry_id, entries, db)
+    alias = db.get(EntryAlias, merge.source_id)
+    if alias and alias.entry_id == target.id:
+        return output(target, db)
+    source = found(merge.source_id, entries, db)
+    check_version(target, merge.expected_version)
+    check_version(source, merge.expected_source_version)
+    check_active(target)
+    check_active(source)
+    operation.record(target, source, source_id=source.id)
     for field in (
         "merchant",
         "description",
@@ -199,6 +397,9 @@ def merge_entry(entry_id: int, merge: Merge, db: DBSession):
     ):
         if getattr(target, field) is None and field not in target.locked_fields:
             setattr(target, field, getattr(source, field))
+            # A manual correction stays protected when it moves to the target.
+            if field in source.locked_fields:
+                target.locked_fields = sorted({*target.locked_fields, field})
     db.execute(
         update(Evidence)
         .where(Evidence.entry_id == source.id)
@@ -210,12 +411,9 @@ def merge_entry(entry_id: int, merge: Merge, db: DBSession):
         .values(entry_id=target.id)
     )
     db.add(EntryAlias(old_id=source.id, entry_id=target.id))
-    target.updated_at = datetime.now(UTC)
     db.flush()
     db.delete(source)
-    db.commit()
-    db.refresh(target)
-    return output(target, db)
+    return operation.commit(target)
 
 
 @app.post("/api/ingest")
@@ -261,6 +459,7 @@ async def ingest(event: Ingest, request: Request, db: DBSession):
                 if key == "card":
                     value = normalize_card(value)
                 setattr(entry, key, value)
+        entry.version += 1
         entry.updated_at = datetime.now(UTC)
     db.add(
         Evidence(

@@ -40,8 +40,16 @@ class Fields(BaseModel):
         return value
 
 
-class Patch(BaseModel):
+class Change(BaseModel):
+    """Safety details for a change. Automated callers must supply all of them."""
+
     model_config = ConfigDict(extra="forbid")
+    operation_id: str | None = Field(default=None, min_length=1, max_length=200)
+    reason: str | None = Field(default=None, min_length=1, max_length=1000)
+    expected_version: int | None = Field(default=None, gt=0)
+
+
+class Patch(Change):
     merchant: str | None = None
     description: str | None = None
     amount: Decimal | None = None
@@ -94,6 +102,6 @@ class LegacyFields(Fields):
     kind: Literal["payment", "refund", "commitment"] = "payment"
 
 
-class Merge(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class Merge(Change):
     source_id: int = Field(gt=0)
+    expected_source_version: int | None = Field(default=None, gt=0)

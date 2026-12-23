@@ -6,6 +6,7 @@ os.environ["LEDGER_DATABASE_URL"] = os.environ.get(
 os.environ["LEDGER_UI_USER"] = "ed"
 os.environ["LEDGER_UI_PASSWORD"] = "password"
 os.environ["LEDGER_INGEST_TOKEN"] = "token"
+os.environ["LEDGER_AGENT_TOKEN"] = "agent-token"
 
 import pytest
 from fastapi.testclient import TestClient

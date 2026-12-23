@@ -31,6 +31,8 @@ class Entry(Base):
     source_url: Mapped[str | None] = mapped_column(Text)
     needs_review: Mapped[bool] = mapped_column(default=True)
     locked_fields: Mapped[list] = mapped_column(JSON, default=list)
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
@@ -61,3 +63,24 @@ class EntryAlias(Base):
     __tablename__ = "entry_aliases"
     old_id: Mapped[int] = mapped_column(primary_key=True)
     entry_id: Mapped[int] = mapped_column(ForeignKey("entries.id"))
+
+
+class EntryChange(Base):
+    """What an entry looked like before a change, who made it and why.
+
+    Entry ids are not foreign keys because a merge removes its source entry.
+    """
+
+    __tablename__ = "entry_changes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operation_id: Mapped[str | None] = mapped_column(String(200), unique=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(20))
+    actor: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str | None] = mapped_column(String(1000))
+    entry_id: Mapped[int] = mapped_column(index=True)
+    source_id: Mapped[int | None] = mapped_column(index=True)
+    before: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
