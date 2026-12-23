@@ -1,0 +1,66 @@
+name: Open Lab pin update PR
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-pin-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Lab
+        uses: actions/checkout@v7
+        with:
+          repository: EdwardSalkeld/lab
+          token: ${{ secrets.LAB_REPO_TOKEN }}
+          path: lab
+      - name: Select successful main commit
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          latest=$(gh api repos/EdwardSalkeld/spend-ledger/commits/main --jq .sha)
+          if [ -n "$EVENT_SHA" ] && [ "$EVENT_SHA" != "$latest" ]; then
+            echo 'Skipping stale CI run.'
+            echo 'update=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "sha=$latest" >> "$GITHUB_OUTPUT"
+          echo 'update=true' >> "$GITHUB_OUTPUT"
+      - name: Install Nix
+        if: steps.target.outputs.update == 'true'
+        uses: DeterminateSystems/nix-installer-action@v23
+      - name: Update pin
+        if: steps.target.outputs.update == 'true'
+        working-directory: lab
+        env:
+          TARGET_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          sed -i -E 's|(spend-ledger.url = "github:EdwardSalkeld/spend-ledger/)[^"]+(";)|\1'"$TARGET_SHA"'\2|' flake.nix
+          nix flake update spend-ledger
+      - name: Create or update Lab PR
+        if: steps.target.outputs.update == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.LAB_REPO_TOKEN }}
+          path: lab
+          branch: billy/auto-deploy-spend-ledger
+          base: main
+          delete-branch: true
+          commit-message: Update spend ledger to ${{ steps.target.outputs.sha }}
+          title: Update spend ledger
+          body: Update the spend ledger pin to ${{ steps.target.outputs.sha }} after successful CI.
